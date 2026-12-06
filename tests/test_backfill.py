@@ -65,6 +65,12 @@ red = backfill.reduce_file(*got[0])
 assert red[:3] == (A, 1, 202501010010) and set(red[3]) == {MILK, SOAP, ODDP}, red  # the chain's own code is dropped
 assert backfill.reduce_file("Promo7290058140886-001-202501010010.xml", rows) is None
 assert backfill.reduce_file(f"PriceFull{A}-001-202501010010.xml", [(MILK, "0", "x", False)])[3] == {}
+# Mahsanei HaShuk's cut-off 729 codes are its barcodes (the full listing's price wins); the same code elsewhere isn't
+cut = [("191225", "59.90", "האגיס", False), ("6920836", "16.50", "מעושן", False),
+       ("7290006920836", "15.80", "הצהובה הטובה מעושן", False), ("1201589", "20.00", "ביצים", True)]
+assert backfill.reduce_file("PriceFull7290661400001-001-202501010010.xml", cut)[3] == {
+    "7290000191225": 59.9, "7290006920836": 15.8}
+assert backfill.reduce_file(f"PriceFull{A}-001-202501010010.xml", cut)[3] == {"7290006920836": 15.8}
 
 # ---------------------------------------------------------------- 2. days of files, fetched like Kaggle versions
 D = [20250100 + i for i in range(0, 12)]  # D[1] = 2025-01-01 ... D[11] = 2025-01-11

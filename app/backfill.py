@@ -144,7 +144,7 @@ def read_csv(text):
         yield cur, rows
 
 
-_KEYS = {}  # (item code, weighted) -> barcode key, or None for codes that aren't one
+_KEYS = {}  # (item code, weighted, a STRIPPED_729 chain) -> barcode key, or None for codes that aren't one
 
 
 def reduce_file(file_name, rows):
@@ -157,11 +157,13 @@ def reduce_file(file_name, rows):
     prices, names = {}, {}
     if len(_KEYS) > 2_000_000:
         _KEYS.clear()
+    cut = chain in indexer.STRIPPED_729
+    direct = set()
     for code, price, name, weighted in rows:
-        key = _KEYS.get((code, weighted), 0)
-        if key == 0:  # the barcode rules are the same for every chain: worked out once per code
+        key = _KEYS.get((code, weighted, cut), 0)
+        if key == 0:  # the barcode rules are the same for every chain but STRIPPED_729's: worked out once per code
             k, scope = indexer.product_key(chain, code, weighted)
-            key = _KEYS[(code, weighted)] = k if scope == "global" and indexer.comparable(k) else None
+            key = _KEYS[(code, weighted, cut)] = k if scope == "global" and indexer.comparable(k) else None
         if key is None:
             continue
         try:
@@ -170,6 +172,11 @@ def reduce_file(file_name, rows):
             continue
         if p <= 0:
             continue
+        if key != code.strip():  # a cut-off barcode: the row listing it in full, if any, is the price (as indexed)
+            if key in direct:
+                continue
+        else:
+            direct.add(key)
         prices[key] = p
         if name:
             names[key] = name

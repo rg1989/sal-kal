@@ -1,5 +1,6 @@
 """Run: .venv/bin/python tests/test_indexer.py"""
 import logging
+import multiprocessing
 import os
 import sqlite3
 import sys
@@ -7,6 +8,8 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if sys.platform == "darwin":  # macOS starts pool workers by spawn, which runs this whole script again in each
+    multiprocessing.set_start_method("fork")
 tmp = tempfile.TemporaryDirectory()
 os.environ["BASKET_USER_DB"] = os.path.join(tmp.name, "user.db")  # never the household's own user.db
 
@@ -17,8 +20,9 @@ from app import trust  # noqa: E402
 
 logging.getLogger("indexer").setLevel(logging.CRITICAL)  # the failing-confirm case logs a traceback on purpose
 # the run fixtures below are dated 2026-11-05: judge freshness as of that day, or they go stale and the test fails
-_cutoff = trust.fresh_cutoff
+_cutoff, _ncutoff = trust.fresh_cutoff, trust.names_cutoff
 trust.fresh_cutoff = lambda now=None: _cutoff(now or time.mktime((2026, 11, 5, 12, 0, 0, 0, 0, -1)))
+trust.names_cutoff = lambda now=None: _ncutoff(now or time.mktime((2026, 11, 5, 12, 0, 0, 0, 0, -1)))
 
 NOW = int(time.strftime("%Y%m%d%H%M"))
 FAR = 299912312359  # a store whose prices never go stale
@@ -245,6 +249,125 @@ for t in ("item_names", "price_history", "price_last"):
 assert sorted(r[0] for r in q("SELECT key FROM products_fts")) == ["A:7290000000411", "B:7290000000411"]
 assert q("SELECT key FROM u.cart_items") == [(G,)]
 assert ix.rekey(c) == 0
+c.close()
+
+# ---------------------------------------------------------------- barcodes published with the 729 prefix cut off
+MH, MH2, SH = "7290661400001", "7290633800006", "7290027600007"   # Mahsanei HaShuk (both ids), Shufersal
+assert ix.product_key(MH, "191225") == ("7290000191225", "global")      # Huggies, 7290000 + 6 digits
+assert ix.product_key(MH, "1201589") == ("7290001201589", "global")     # eggs, 729000 + 7 digits
+assert ix.product_key(MH2, "191225") == ("7290000191225", "global")
+assert ix.product_key(MH, "00191225") == ("7290000191225", "global")    # leading zeros dropped first
+for short in ("8", "145", "541"):   # "8" is a pensioner's delivery fee: 7290000000008 would be red cabbage
+    assert ix.stripped_barcode(short) is None and ix.product_key(MH, short) == (f"{MH}:{short}", "chain"), short
+assert not trust.gs1_ok("7290000191226") and ix.product_key(MH, "191226") == (f"{MH}:191226", "chain")
+assert ix.product_key(MH, "191225", weighted=True) == (f"{MH}:191225", "chain")  # weighed: the chain's own number
+assert ix.product_key(MH, "7290000066189") == ("7290000066189", "global")      # a barcode as published: unchanged
+assert ix.product_key(MH, ean("9007001")) == (ean("9007001"), "global")         # EAN-8 too
+assert ix.product_key(MH, "12345678901") == (f"{MH}:12345678901", "chain")      # 11 digits: not a cut-off 729 code
+assert ix.product_key(SH, "191225") == (f"{SH}:191225", "chain"), "only STRIPPED_729 chains"
+
+# a price file: the barcode is the key and the products code, the chain's name votes; a file listing a barcode both
+# cut short and in full keeps the full one's price, whichever comes first, and records no price change for it
+c, _ = fresh_db("cut729")
+cd = os.path.join(tmp.name, "cut729", "dumps", "MahsaniAShukNewSource")
+os.makedirs(cd)
+SMOKED, CHILI = "7290006920836", "7290006920935"
+f = price_file(cd, "PriceFull", MH, 1, 202611050100, [
+    ("191225", "האגיס אקסטרה קר מידה 2", 59.9), ("6920836", "מעושן פרוס 350 גרם", 16.5),
+    (SMOKED, "הצהובה הטובה מעושן פרוס 350 גרם", 15.8), (CHILI, "הצהובה הטובה חריפה פרוס 350 גרם", 14.8),
+    ("6920935", "חריפה פרוס 350 גרם", 16.5), ("8", "משלוח פנסיונר", 10.0)])
+for _ in range(2):
+    ix.index_prices(c, f, {"chain": MH, "store": 1, "ts": 202611050100}, {MH: set()}, {})
+q = lambda sql, *a: c.execute(sql, a).fetchall()  # noqa: E731
+assert q("SELECT key, price FROM prices ORDER BY key") == [
+    ("7290000191225", 59.9), (SMOKED, 15.8), (CHILI, 14.8), (f"{MH}:8", 10.0)]
+assert q("SELECT count(*) FROM price_moves_raw") == [(0,)], "the cut-off row never overwrites the full one"
+assert q("SELECT code, scope FROM products WHERE key='7290000191225'") == [("7290000191225", "global")]
+assert q("SELECT name FROM item_names WHERE key='7290000191225' AND chain_id=?", MH) == [("האגיס אקסטרה קר מידה 2",)]
+c.close()
+
+# a run before --rekey: the chain row an older run stored for the code doesn't send the code's deals there
+c, dbp = fresh_db("cut729run")
+rd = os.path.join(tmp.name, "cut729run", "dumps", "MahsaniAShukNewSource")
+os.makedirs(rd)
+c.execute("INSERT INTO products(key, code, name, is_weighted, scope) VALUES(?, '191225', 'האגיס', 0, 'chain')",
+          (f"{MH}:191225",))
+c.execute("INSERT INTO products(key, code, name, is_weighted, scope) VALUES(?, '1201589', 'ביצים', 1, 'chain')",
+          (f"{MH}:1201589",))   # sold by weight somewhere: still the chain's item in its promos
+c.commit()
+price_file(rd, "PriceFull", MH, 1, 202611050100, [("191225", "האגיס אקסטרה קר מידה 2", 59.9)])
+with open(os.path.join(rd, f"PromoFull{MH}-001-202611050100.xml"), "w", encoding="utf-8") as fh:
+    fh.write(f"<Root><ChainId>{MH}</ChainId><StoreId>1</StoreId><Promotions><Promotion><PromotionId>7</PromotionId>"
+             "<PromotionDescription>2 ב 100</PromotionDescription><PromotionStartDate>2026-11-01</PromotionStartDate>"
+             "<PromotionEndDate>2099-01-01</PromotionEndDate><MinQty>2</MinQty><DiscountedPrice>100</DiscountedPrice>"
+             "<ClubId>0</ClubId><PromotionItems><Item><ItemCode>191225</ItemCode><IsGiftItem>0</IsGiftItem></Item>"
+             "<Item><ItemCode>1201589</ItemCode><IsGiftItem>0</IsGiftItem></Item></PromotionItems></Promotion>"
+             "</Promotions></Root>")
+assert ix.run(os.path.dirname(rd), dbp)
+assert sorted(r[0] for r in c.execute("SELECT key FROM promo_items")) == ["7290000191225", f"{MH}:1201589"]
+c.close()
+
+# --rekey: rows stored under '<chain>:<code>' move to the barcode
+c, _ = fresh_db("rekey729")
+HUG, EGG, OLD_HUG, OLD_EGG = "7290000191225", "7290001201589", f"{MH}:191225", f"{MH}:1201589"
+WCODE = ean("729000340000")[6:]                                   # expands to a valid barcode, but sold by weight
+price(c, OLD_HUG, MH, 1, 59.9, ts=100)
+price(c, OLD_HUG, MH, 2, 61.9, ts=100)
+c.execute("UPDATE products SET name='האגיס מידה 2', quantity='24', unit='יח', is_weighted=0 WHERE key=?", (OLD_HUG,))
+price(c, EGG, SH, 1, 15.9, "ביצים L 12 יח")                       # the barcode, already known from another chain
+price(c, OLD_EGG, MH, 1, 14.9, ts=100)
+price(c, f"{MH2}:1201589", MH2, 1, 14.5, ts=100)                  # the chain's other id
+price(c, EGG, MH, 2, 13.9, "ביצים L", ts=300)                     # a newer file already listed it in full
+price(c, OLD_EGG, MH, 2, 14.9, ts=200)
+for k, name in ((f"{MH}:8", "משלוח פנסיונר"), (f"{MH}:{WCODE}", "עגבניות"), (f"{SH}:191225", "x")):
+    price(c, k, k.split(":")[0], 1, 9.9, name, ts=100)
+c.execute("UPDATE products SET is_weighted=1 WHERE key=?", (f"{MH}:{WCODE}",))
+c.execute("INSERT INTO promo_items VALUES(?, ?, 1, 'p1', 100)", (OLD_HUG, MH))
+c.execute("INSERT INTO price_history VALUES(?, ?, 20261105, 59.9, 61.9, 2)", (OLD_HUG, MH))
+c.execute("INSERT INTO price_last VALUES(?, ?, 59.9, 61.9, 20261105)", (OLD_HUG, MH))
+c.execute("INSERT INTO price_flags VALUES(?, ?, 2, 59.9)", (OLD_HUG, MH))
+c.execute("INSERT INTO products_fts(key, name, manufacturer, code) VALUES(?, 'האגיס מידה 2', '', '191225')", (OLD_HUG,))
+c.executemany("INSERT INTO u.carts(id, name) VALUES(?, ?)", [(1, "בית"), (2, "שבת")])
+c.executemany("INSERT INTO u.cart_items VALUES(?,?,?,?,?)",
+              [(1, OLD_HUG, 2, "האגיס", 0), (2, OLD_EGG, 1, "ביצים", 0), (2, EGG, 3, "ביצים L", 1)])
+c.commit()
+assert ix.rekey(c) == 3
+assert q("SELECT key, chain_id, store_id, price FROM prices WHERE key IN (?, ?) ORDER BY key, chain_id, store_id",
+         HUG, EGG) == [(HUG, MH, 1, 59.9), (HUG, MH, 2, 61.9), (EGG, SH, 1, 15.9), (EGG, MH2, 1, 14.5),
+                       (EGG, MH, 1, 14.9), (EGG, MH, 2, 13.9)]
+assert q("SELECT count(*) FROM prices WHERE key IN (?, ?)", OLD_HUG, OLD_EGG) == [(0,)]
+assert q("SELECT code, name, quantity, unit, scope FROM products WHERE key=?", HUG) == [
+    (HUG, "האגיס מידה 2", "24", "יח", "global")]
+assert q("SELECT name FROM products WHERE key=?", EGG) == [("ביצים L 12 יח",)], "the barcode's own row stays"
+assert q("SELECT key FROM products WHERE key LIKE '%:%' ORDER BY key") == [
+    (f"{SH}:191225",), (f"{MH}:{WCODE}",), (f"{MH}:8",)], "the moved chain rows go; produce, weighed, others stay"
+assert q("SELECT key FROM promo_items") == [(HUG,)]
+for t in ("price_history", "price_last", "price_flags"):
+    assert q(f"SELECT count(*) FROM {t} WHERE key=?", OLD_HUG) == [(0,)], t
+assert q("SELECT cart_id, key, qty FROM u.cart_items ORDER BY cart_id") == [(1, HUG, 2), (2, EGG, 3)]
+assert sorted(r[0] for r in q("SELECT key FROM products_fts")) == [HUG]
+assert ix.rekey(c) == 0
+# its prices count once the chain's name for the barcode is known (the next file, or --names)
+assert ix.confirm(c)
+assert q("SELECT store_count FROM products WHERE key=?", HUG) == [(0,)]
+c.execute("INSERT INTO item_names VALUES(?, ?, 'האגיס אקסטרה קר מידה 2', ?)", (HUG, MH, NOW))
+c.commit()
+assert ix.confirm(c)
+assert q("SELECT store_count FROM products WHERE key=?", HUG) == [(2,)]
+c.close()
+
+# the name check judges a coincidence like any other chain's name: in-store challah under a bread maker's barcode
+c, _ = fresh_db("cut729names")
+BREAD = "7290008899321"
+for ch, name in (("A", "לחם אחיד פרוס"), ("B", "לחם אחיד פרוס 750 גרם"), ("C", "לחם אחיד")):
+    price(c, BREAD, ch, 1, 7.9, name)
+cd = os.path.join(tmp.name, "cut729names", "dumps", "M")
+os.makedirs(cd)
+f = price_file(cd, "PriceFull", MH, 1, NOW, [("8899321", "חלה רגילה קלועה(אפיה  מקומית).", 12.9)])
+ix.index_prices(c, f, {"chain": MH, "store": 1, "ts": NOW}, {MH: set()}, {})
+c.commit()
+ix.build_name_flags(c)
+assert q("SELECT key, chain_id FROM name_flags") == [(BREAD, MH)]
 c.close()
 
 # ---------------------------------------------------------------- promotions

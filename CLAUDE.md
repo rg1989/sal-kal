@@ -166,6 +166,14 @@ Packaged goods use the manufacturer EAN barcode as ItemCode → identical across
 Exceptions: weighed produce/deli (chain-internal short codes, or 13-digit codes starting with 2) and store brands.
 Implementation: `product_key()` → global key = barcode; otherwise `"<chainid>:<code>"`. Chain-scoped items are grouped
 in search by a normalized name (`products.norm`) and shown per store as similar items, but never counted in totals.
+Cut-off 729 barcodes (2026-12-03): Mahsanei HaShuk publishes most barcodes with the leading 729(000…) cut off (Huggies
+7290000191225 as item 191225, eggs 7290001201589 as 1201589). For chains in `indexer.STRIPPED_729` only, a non-weighed
+code that fails `is_global_code` is keyed as "729" + the code (leading zeros dropped) padded to 10 digits when that
+passes `is_global_code` (`stripped_barcode`; 1-4 digit codes all land in the shared produce range). products.code is the
+barcode. Elsewhere such expansions are mostly in-store bakery/fish/bag numbers passing the check digit by chance
+(Yochananof: 41 expand, 2 sold by another chain; Mahsanei: 1,392 / 1,113), so other chains are not expanded. A file
+listing one barcode both ways keeps the full listing's row (else every read swaps them: fake price changes). Old
+`<chain>:<code>` rows move with `--rekey --names` (moves prices, deals' items, carts; its names come from --names).
 
 ## Delivery fees (not in the price files — editable defaults in `app/chains.py`, user-overridable in the UI)
 Sources: ice.co.il (5 Jul 2026), nativ.org.il (5 Jun 2026), ynet/Calcalist/Bizportal (2026).

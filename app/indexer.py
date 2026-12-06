@@ -224,10 +224,40 @@ def normalize_name(name):
     return " ".join(s.split()).strip().lower()
 
 
-def product_key(chain, code, weighted=False):
+# Chains whose own item codes are mostly Israeli barcodes with the leading 729 cut off (stripped_barcode). Measured on
+# two towns' price files (2026-12-03), non-weighed codes of 5-10 digits whose expansion has a valid check digit, and
+# how many of those another chain sells: Mahsanei HaShuk 1,392 / 1,113 (80%; its name differs from the
+# other chains' for 18). Elsewhere the expansions are mostly in-store bakery, fish and bag numbers that pass the check
+# digit by chance: Yochananof 41 / 2, King Store 11 / 1, Tiv Taam 7 / 1. Victory (68 / 41) and Fresh Market (103 / 55)
+# are in between: a third or more of theirs are bake-off bread and produce codes no other chain sells.
+STRIPPED_729 = frozenset({"7290661400001", "7290633800006"})  # Mahsanei HaShuk (both chain ids)
+
+
+def stripped_barcode(code):
+    """The Israeli barcode a chain published with its leading 729 (and the zeros after it) cut off, or None.
+    Mahsanei HaShuk sells Huggies 7290000191225 as item 191225 and eggs 7290001201589 as 1201589: '729' + the code
+    without leading zeros, padded to 10 digits, counts when is_global_code accepts it (check digit right, not the
+    shared produce range 729000000xxxx, where every 1-4 digit produce or service number lands)."""
     code = (code or "").strip()
-    if not weighted and is_global_code(code):
-        return code, "global"
+    short = code.lstrip("0")
+    if not code.isdigit() or not short or len(short) > 10:
+        return None
+    full = "729" + short.zfill(10)
+    return full if is_global_code(full) else None
+
+
+def product_key(chain, code, weighted=False):
+    """(key, scope): a manufacturer barcode is its own key, shared by every chain; any other code is the chain's own
+    item, '<chain>:<code>'. At a STRIPPED_729 chain, a code that is a barcode with the 729 prefix cut off
+    (stripped_barcode) is keyed by the full barcode. Weighed items never are: chains price them per kilo under their
+    own numbers."""
+    code = (code or "").strip()
+    if not weighted:
+        if is_global_code(code):
+            return code, "global"
+        full = stripped_barcode(code) if chain in STRIPPED_729 else None
+        if full:
+            return full, "global"
     return f"{chain}:{code}", "chain"
 
 
@@ -363,6 +393,10 @@ def index_prices(con, path, meta, scoped_cache, names_seen=None):
     chain, store, ts = meta["chain"], meta["store"], meta["ts"]
     prices, products, names = [], [], []
     names_seen = {} if names_seen is None else names_seen
+    # A file can list one barcode both in full and cut short (Mahsanei HaShuk: 7290006920836 at ₪15.80 and 6920836 at
+    # ₪16.50). The full barcode's row is the price: two rows for one store would swap places on every read of the
+    # file, and each swap is a price change (trigger prices_moved).
+    direct, cut_at = set(), {}
     for el, _ in iter_records(path, {"item", "product", "line"}, "itemcode"):
         d = children(el)
         code = d.get("itemcode")
@@ -373,14 +407,23 @@ def index_prices(con, path, meta, scoped_cache, names_seen=None):
         key, scope = product_key(chain, code, weighted)
         if scope == "chain":
             scoped_cache[chain].add(code)
+        elif key != code.strip():  # a cut-off barcode
+            if key in direct:
+                continue
+            cut_at[key] = len(prices)
+        else:
+            direct.add(key)
+            if key in cut_at:
+                prices[cut_at.pop(key)] = None
         prices.append((key, chain, store, price, ts))
         pname = d.get("itemname") or d.get("itemnm") or ""
         if scope == "global" and pname.strip():
             _name_row(names, names_seen, key, chain, pname.strip(), ts)
-        products.append((key, code, pname,
+        products.append((key, key if scope == "global" else code, pname,
                          d.get("manufacturername") or d.get("manufactureritemdescription") or "",
                          d.get("quantity") or "", d.get("unitqty") or d.get("unitofmeasure") or "",
                          1 if weighted else 0, scope, normalize_name(pname) if scope == "chain" else None))
+    prices = [p for p in prices if p is not None]
     con.executemany(
         """INSERT INTO prices(key, chain_id, store_id, price, ts) VALUES(?,?,?,?,?)
            ON CONFLICT(key, chain_id, store_id) DO UPDATE SET price=excluded.price, ts=excluded.ts
@@ -662,8 +705,12 @@ def _run(con, dumps, only, confirm_always, rebuild_since=None):
     state = {(r["chain_id"], r["store_id"]): (r["price_full_ts"], r["promo_full_ts"])
              for r in con.execute("SELECT chain_id, store_id, price_full_ts, promo_full_ts FROM stores")}
     scoped_cache, names_seen = defaultdict(set), {}
-    for r in con.execute("SELECT code, substr(key, 1, instr(key, ':')-1) AS chain FROM products WHERE scope='chain'"):
-        scoped_cache[r["chain"]].add(r["code"])
+    for r in con.execute("""SELECT code, is_weighted, substr(key, 1, instr(key, ':')-1) AS chain FROM products
+                            WHERE scope='chain'"""):
+        # a chain row whose code the barcode rules now key as a barcode (a cut-off 729 code before --rekey) isn't
+        # one: its promo items go to the barcode, as its prices do
+        if r["is_weighted"] or product_key(r["chain"], r["code"])[1] == "chain":
+            scoped_cache[r["chain"]].add(r["code"])
     before_products = con.execute("SELECT count(*) FROM products").fetchone()[0]
 
     # latest full file per store; deltas after it
@@ -1133,7 +1180,13 @@ def backfill_names(con, dumps, workers=None):
 
 
 def rekey(con):
-    """--rekey: bare keys stored as manufacturer barcodes that is_global_code no longer accepts (GS1 check digit,
+    """--rekey: rows stored under older barcode rules move to the keys new files give them, both ways
+    (_rekey_to_chain, _rekey_to_barcode). Returns how many old keys moved."""
+    return _rekey_to_chain(con) + _rekey_to_barcode(con)
+
+
+def _rekey_to_chain(con):
+    """Bare keys stored as manufacturer barcodes that is_global_code no longer accepts (GS1 check digit,
     shared produce codes 729000000xxxx) move to per-chain keys '<chain>:<code>', as new files key them: prices and
     promo_items rows are copied (a newer row already under the new key wins) and removed, each chain gets its own
     products row (its own newest name when known), the old key's names, flags and history go, and its products row
@@ -1195,6 +1248,69 @@ def rekey(con):
                        FROM products WHERE key IN (SELECT key FROM temp.nk)""")
     log.info("rekey: %d keys -> %d chain keys in %.0fs", len(bad), len(pairs), time.time() - t)
     return len(bad)
+
+
+def _rekey_to_barcode(con):
+    """Per-chain keys '<chain>:<code>' whose code product_key now reads as a barcode (a STRIPPED_729 chain's code
+    with the 729 prefix cut off) move to that barcode, as new files key them: prices and promo_items rows are copied
+    (a row the barcode already has, from the chain listing it in full, stays) and removed; the barcode gets a products
+    row from the chain's own one when it has none; carts holding the chain item now hold the barcode (a cart that
+    already holds both keeps its barcode line). The chain key's flags, history and deals go (its history was
+    recorded without the name check), and so does its products row. The chain's names for the barcode come with its
+    next price file, or at once with --names: until then its prices aren't confirmed. Mahsanei HaShuk's branches in
+    two towns: ~1.4k keys."""
+    t = time.time()
+    cols = ("code", "name", "manufacturer", "quantity", "unit")
+    moves = []
+    for r in con.execute(f"""SELECT key, {', '.join(cols)}, is_weighted FROM products WHERE scope='chain'
+                             AND substr(key, 1, instr(key, ':') - 1) IN ({','.join('?' * len(STRIPPED_729))})""",
+                         sorted(STRIPPED_729)):
+        key, code, weighted = r[0], r[1] or "", r[-1]
+        chain = key.split(":", 1)[0]
+        new, scope = product_key(chain, code, bool(weighted))
+        if scope == "global":
+            moves.append((key, new, *r[1:6]))
+    log.info("rekey: %d chain keys are cut-off barcodes", len(moves))
+    if not moves:
+        return 0
+    with con:
+        con.execute("DROP TABLE IF EXISTS temp.mv")
+        con.execute("CREATE TEMP TABLE mv(old TEXT PRIMARY KEY, new TEXT) WITHOUT ROWID")
+        con.executemany("INSERT INTO mv VALUES(?,?)", [m[:2] for m in moves])
+        known = {r[0] for r in con.execute("SELECT key FROM products WHERE key IN (SELECT new FROM temp.mv)")}
+        added = []
+        for old, new, code, name, manufacturer, quantity, unit in moves:
+            if new not in known:
+                known.add(new)
+                added.append((new, new, name or "", manufacturer or "", quantity or "", unit or ""))
+        con.executemany("""INSERT INTO products(key, code, name, manufacturer, quantity, unit, is_weighted, scope)
+                           VALUES(?,?,?,?,?,?,0,'global')""", added)
+        con.execute("""INSERT INTO prices(key, chain_id, store_id, price, ts)
+                       SELECT m.new, p.chain_id, p.store_id, p.price, p.ts FROM prices p JOIN temp.mv m ON m.old=p.key
+                       WHERE true
+                       ON CONFLICT(key, chain_id, store_id) DO UPDATE SET price=excluded.price, ts=excluded.ts
+                       WHERE excluded.ts > prices.ts""")
+        con.execute("DELETE FROM prices WHERE key IN (SELECT old FROM temp.mv)")
+        con.execute("""INSERT INTO promo_items(key, chain_id, store_id, promo_id, ts)
+                       SELECT m.new, i.chain_id, i.store_id, i.promo_id, i.ts FROM promo_items i
+                       JOIN temp.mv m ON m.old=i.key WHERE true
+                       ON CONFLICT DO UPDATE SET ts=excluded.ts WHERE excluded.ts > promo_items.ts""")
+        con.execute("DELETE FROM promo_items WHERE key IN (SELECT old FROM temp.mv)")
+        for table in ("item_names", "name_flags", "price_flags", "price_history", "price_last"):
+            con.execute(f"DELETE FROM {table} WHERE key IN (SELECT old FROM temp.mv)")
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deals'").fetchone():
+            con.execute("DELETE FROM deals WHERE key IN (SELECT old FROM temp.mv)")
+        if con.execute("SELECT 1 FROM pragma_database_list WHERE name='u'").fetchone():
+            con.execute("""UPDATE OR IGNORE u.cart_items SET key=(SELECT new FROM temp.mv WHERE old=cart_items.key)
+                           WHERE key IN (SELECT old FROM temp.mv)""")
+            con.execute("DELETE FROM u.cart_items WHERE key IN (SELECT old FROM temp.mv)")
+        con.execute("DELETE FROM products WHERE key IN (SELECT old FROM temp.mv)")
+        con.execute("DELETE FROM products_fts WHERE key IN (SELECT old FROM temp.mv)")
+        con.executemany("INSERT INTO products_fts(key, name, manufacturer, code) VALUES(?,?,?,?)",
+                        [(k, name, manufacturer, code) for k, code, name, manufacturer, _, _ in added])
+    log.info("rekey: %d chain keys -> %d barcodes (%d new products) in %.0fs", len(moves),
+             len({m[1] for m in moves}), len(added), time.time() - t)
+    return len(moves)
 
 
 def reread_promos(con):
@@ -1287,7 +1403,9 @@ def main():
     ap.add_argument("--only", help="comma-separated file kinds to index, e.g. promofull,promo")
     ap.add_argument("--confirm", action="store_true", help="rebuild flags, stats and history even with no new files")
     ap.add_argument("--rekey", action="store_true",
-                    help="one-off: move bare keys that aren't manufacturer barcodes to per-chain keys")
+                    help="one-off: move keys stored under older barcode rules (bare keys that aren't manufacturer "
+                         "barcodes to per-chain keys, cut-off 729 barcodes to the barcode); with --names, the moved "
+                         "prices are confirmed at once")
     ap.add_argument("--names", action="store_true",
                     help="one-off: read shelf names from every store's current price files")
     ap.add_argument("--promos-again", action="store_true",
